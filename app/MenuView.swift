@@ -34,6 +34,9 @@ struct MenuView: View {
                     .padding(10)
                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
                     .accessibilityLabel("작업 결과, \(message)")
+                if model.needsPermission {
+                    Button("앱 관리 설정 열기", action: model.openPermissions)
+                }
             }
             Divider()
             footer

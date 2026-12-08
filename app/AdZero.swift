@@ -32,6 +32,7 @@ final class AppModel: NSObject, ObservableObject, SPUUpdaterDelegate {
     @Published private(set) var rows: [AppRow] = []
     @Published private(set) var busy = false
     @Published private(set) var message: String?
+    @Published private(set) var needsPermission = false
     @Published private(set) var loginEnabled = false
     @Published private(set) var autoUpdate = true
     @Published private(set) var autoReapply = UserDefaults.standard.bool(forKey: "autoReapply")
@@ -103,12 +104,20 @@ final class AppModel: NSObject, ObservableObject, SPUUpdaterDelegate {
         guard !busy, !selection.isEmpty else { return }
         busy = true
         message = nil
+        needsPermission = false
         let open = selection.filter { !running($0).isEmpty }
         var skipOpen = automatic
         if !open.isEmpty && !automatic {
             let alert = NSAlert()
             alert.messageText = "실행 중인 앱을 다시 열까요?"
             alert.informativeText = open.map(\.name).joined(separator: ", ") + "을 종료하고 작업 후 다시 엽니다."
+            let requiresTerminal = selection.contains { row in
+                let resources = row.appURL.appendingPathComponent("Contents/Resources")
+                return row.id == "com.kakao.KakaoTalkMac" && !FileManager.default.isWritableFile(atPath: resources.path)
+            }
+            if requiresTerminal {
+                alert.informativeText += "\n\n터미널이 열리면 Mac 로그인 암호를 입력하고 Return을 누르세요."
+            }
             alert.addButton(withTitle: "종료 후 적용")
             if open.count < selection.count { alert.addButton(withTitle: "실행 중인 앱 건너뛰기") }
             alert.addButton(withTitle: "취소").keyEquivalent = "\u{1b}"
@@ -165,6 +174,9 @@ final class AppModel: NSObject, ObservableObject, SPUUpdaterDelegate {
                 defaults.removeObject(forKey: "attempt." + row.id)
                 result = enabled ? "광고 제거 완료" : "원본 복원 완료"
             } catch {
+                if let issue = error as? LayoutError {
+                    needsPermission = needsPermission || issue.requiresAppManagement
+                }
                 result = error.localizedDescription
             }
         }
