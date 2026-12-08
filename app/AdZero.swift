@@ -25,6 +25,16 @@ struct AppRow: Identifiable {
     let state: RemovalState
     let version: String
     let updated: Bool
+
+    var usesSystemCopy: Bool {
+        guard id == "com.kakao.KakaoTalkMac", appURL.path == "/Applications/KakaoTalk.app" else {
+            return false
+        }
+        return [appURL, appURL.appendingPathComponent("Contents/Resources")].contains { url in
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+            return (attributes?[.ownerAccountID] as? NSNumber)?.intValue == 0
+        }
+    }
 }
 
 @MainActor
@@ -96,7 +106,7 @@ final class AppModel: NSObject, ObservableObject, SPUUpdaterDelegate {
 
     private func running(_ row: AppRow) -> [NSRunningApplication] {
         NSRunningApplication.runningApplications(withBundleIdentifier: row.id).filter {
-            $0.bundleURL?.standardizedFileURL == row.appURL.standardizedFileURL && !$0.isTerminated
+            $0.bundleURL?.standardizedFileURL.path == row.appURL.standardizedFileURL.path && !$0.isTerminated
         }
     }
 
@@ -106,26 +116,31 @@ final class AppModel: NSObject, ObservableObject, SPUUpdaterDelegate {
         message = nil
         needsPermission = false
         let open = selection.filter { !running($0).isEmpty }
+        let explainCopy = enabled && !defaults.bool(forKey: "explainedKakaoCopy")
+            && selection.contains(where: \.usesSystemCopy)
         var skipOpen = automatic
-        if !open.isEmpty && !automatic {
+        if !automatic && (!open.isEmpty || explainCopy) {
             let alert = NSAlert()
-            alert.messageText = "실행 중인 앱을 다시 열까요?"
-            alert.informativeText = open.map(\.name).joined(separator: ", ") + "을 종료하고 작업 후 다시 엽니다."
-            let requiresTerminal = selection.contains { row in
-                let resources = row.appURL.appendingPathComponent("Contents/Resources")
-                return row.id == "com.kakao.KakaoTalkMac" && !FileManager.default.isWritableFile(atPath: resources.path)
+            let canSkip = !open.isEmpty && open.count < selection.count
+            alert.messageText = open.isEmpty ? "카카오톡 광고를 제거할까요?" : "실행 중인 앱을 다시 열까요?"
+            var details: [String] = []
+            if !open.isEmpty {
+                details.append(open.map(\.name).joined(separator: ", ") + "을 종료하고 작업 후 다시 엽니다.")
             }
-            if requiresTerminal {
-                alert.informativeText += "\n\n터미널이 열리면 Mac 로그인 암호를 입력하고 Return을 누르세요."
+            if explainCopy {
+                details.append("원본을 보관하고 Dock에서 사용하던 경로에 복사본을 설치합니다. 카카오톡이 두 번 열릴 수 있어요. macOS에서 앱 관리 권한을 요청하면 허용해 주세요.")
             }
-            alert.addButton(withTitle: "종료 후 적용")
-            if open.count < selection.count { alert.addButton(withTitle: "실행 중인 앱 건너뛰기") }
+            alert.informativeText = details.joined(separator: "\n\n")
+            alert.addButton(withTitle: open.isEmpty ? "광고 제거" : (enabled ? "종료 후 적용" : "종료 후 복원"))
+            if canSkip { alert.addButton(withTitle: "실행 중인 앱 건너뛰기") }
             alert.addButton(withTitle: "취소").keyEquivalent = "\u{1b}"
             NSApp.activate(ignoringOtherApps: true)
             let response = alert.runModal()
             if response != .alertFirstButtonReturn {
-                guard response == .alertSecondButtonReturn, open.count < selection.count else {
+                guard canSkip && response == .alertSecondButtonReturn else {
                     busy = false
+                    refresh()
+                    installWhenIdle()
                     return
                 }
                 skipOpen = true
@@ -143,6 +158,7 @@ final class AppModel: NSObject, ObservableObject, SPUUpdaterDelegate {
                 results.append(row.name + " · " + result)
             }
             message = results.joined(separator: "\n")
+            if needsPermission && !automatic { openPermissions() }
             busy = false
             refresh()
             installWhenIdle()
@@ -160,34 +176,87 @@ final class AppModel: NSObject, ObservableObject, SPUUpdaterDelegate {
             }
             guard running(row).isEmpty else { return "앱 종료를 기다리다 중단했어요." }
         }
-        var result: String
+        let checkCopy = enabled && row.usesSystemCopy
         let current = module.inspect()
+        var result: String
+        var changed = false
         if current.version != row.version || current.state != row.state || !running(row).isEmpty {
             result = "상태가 바뀌어 건너뛰었어요. 다시 검사해 주세요."
         } else {
             if automatic { defaults.set(row.version, forKey: "attempt." + row.id) }
             do {
-                try await Task.detached(priority: .userInitiated) {
-                    try module.setEnabled(enabled)
-                }.value
-                defaults.set(enabled ? row.version : nil, forKey: "applied." + row.id)
-                defaults.removeObject(forKey: "attempt." + row.id)
+                if checkCopy { message = "카카오톡 원본을 보관하고 복사본을 준비하고 있어요." }
+                try await write(module, enabled: enabled)
+                changed = true
                 result = enabled ? "광고 제거 완료" : "원본 복원 완료"
             } catch {
-                if let issue = error as? LayoutError {
-                    needsPermission = needsPermission || issue.requiresAppManagement
-                }
                 result = error.localizedDescription
             }
         }
-        if !apps.isEmpty && running(row).isEmpty && [.ready, .applied].contains(module.inspect().state) {
-            do {
-                _ = try await NSWorkspace.shared.openApplication(at: row.appURL, configuration: .init())
-            } catch {
-                result += "\n앱을 다시 열 수 없어요. " + error.localizedDescription
+
+        let verifyLaunch = changed && enabled
+        let shouldReopen = !apps.isEmpty || (changed && checkCopy)
+        if shouldReopen && [.ready, .applied].contains(module.inspect().state) {
+            if let failure = await openApp(row, verifyLaunch: verifyLaunch) {
+                if verifyLaunch {
+                    return await restoreAfterLaunchFailure(row, module: module, failure: failure)
+                }
+                result += "\n" + failure
             }
         }
+        if changed {
+            if checkCopy && !automatic { defaults.set(true, forKey: "explainedKakaoCopy") }
+            defaults.set(enabled ? row.version : nil, forKey: "applied." + row.id)
+            defaults.removeObject(forKey: "attempt." + row.id)
+        }
         return result
+    }
+
+    private func write(_ module: AdModule, enabled: Bool) async throws {
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try module.setEnabled(enabled)
+            }.value
+        } catch {
+            if let issue = error as? LayoutError, issue.requiresAppManagement { needsPermission = true }
+            throw error
+        }
+    }
+
+    private func openApp(_ row: AppRow, verifyLaunch: Bool) async -> String? {
+        do {
+            if running(row).isEmpty {
+                _ = try await NSWorkspace.shared.openApplication(at: row.appURL, configuration: .init())
+            }
+            if verifyLaunch {
+                message = row.name + " 실행을 확인하고 있어요."
+                try await Task.sleep(for: .seconds(5))
+                if running(row).isEmpty { return "앱이 실행 직후 종료됐어요." }
+            }
+            return nil
+        } catch {
+            return "앱을 다시 열 수 없어요. " + error.localizedDescription
+        }
+    }
+
+    private func restoreAfterLaunchFailure(_ row: AppRow, module: AdModule, failure: String) async -> String {
+        defaults.set(row.version, forKey: "attempt." + row.id)
+        guard running(row).isEmpty, module.inspect() == AppSnapshot(state: .applied, version: row.version) else {
+            return failure + "\n앱 상태가 바뀌어 자동 복원을 중단했어요."
+        }
+        message = row.name + " 원본을 복원하고 있어요."
+        do {
+            try await write(module, enabled: false)
+        } catch {
+            return failure + "\n자동 복원 실패 · " + error.localizedDescription
+        }
+        guard module.inspect() == AppSnapshot(state: .ready, version: row.version) else {
+            return failure + "\n원본 상태를 확인할 수 없어요."
+        }
+        if running(row).isEmpty, let error = await openApp(row, verifyLaunch: false) {
+            return failure + "\n원본 복원 완료 · " + error
+        }
+        return failure + "\n원본을 복원하고 다시 열었어요."
     }
 
     func setLogin(_ enabled: Bool) {

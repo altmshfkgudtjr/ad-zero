@@ -162,7 +162,7 @@ struct MenuView: View {
             Toggle("로그인 시 실행", isOn: Binding(get: { model.loginEnabled }, set: model.setLogin))
             Toggle("Ad Zero 자동 업데이트", isOn: Binding(get: { model.autoUpdate }, set: model.setAutoUpdate))
             Toggle("앱 업데이트 후 광고 다시 제거", isOn: Binding(get: { model.autoReapply }, set: model.setAutoReapply))
-            Text("이전에 광고를 제거한 앱이 지원 버전으로 업데이트되면 다시 적용합니다.")
+            Text("이전에 광고를 제거한 앱이 지원 버전으로 업데이트되면 다시 적용합니다. 복사본을 설치할 때 카카오톡이 두 번 열릴 수 있어요.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

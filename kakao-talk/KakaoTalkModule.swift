@@ -157,13 +157,13 @@ public struct KakaoTalkModule: AdModule {
         let original = try saveOriginal(app, spec: spec)
         let next = enabled ? try spec.transform(original, enabled: true) : original
         guard try readInstallation() == app else { throw LayoutError.changed }
-        try LayoutWriter.replace(layout, in: appURL, old: app.data, new: next, info: app.info)
+        try LayoutWriter.replace(layout, in: appURL, old: app.data, new: next, info: app.info, spec: spec)
         let result = try readInstallation()
         guard result.info == app.info else { throw LayoutError.changed }
         guard result.data != next else { return }
         if result.data == app.data { throw LayoutError.changed }
         guard state(of: result) == .recoverable else { throw LayoutError.rollback }
-        try LayoutWriter.replace(layout, in: appURL, old: result.data, new: original, info: result.info)
+        try LayoutWriter.replace(layout, in: appURL, old: result.data, new: original, info: result.info, spec: spec)
         guard try readInstallation().data == original else { throw LayoutError.rollback }
         throw LayoutError.changed
     }

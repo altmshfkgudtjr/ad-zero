@@ -1,77 +1,112 @@
 import XCTest
 @testable import AdCore
 
-final class AdministratorTests: XCTestCase {
-    private let original = Data(repeating: 0x42, count: 20_891)
-    private let replacement = Data(repeating: 0x63, count: 20_891)
-    private let metadata = Data("fixture metadata".utf8)
-    private let app = URL(fileURLWithPath: "/private/tmp")
-        .appendingPathComponent("AdZeroTests-\(UUID().uuidString).app")
-    private var resources: URL { app.appendingPathComponent("Contents/Resources") }
-    private var layout: URL { resources.appendingPathComponent("FSMainViewController.nib") }
-    private var info: URL { app.appendingPathComponent("Contents/Info.plist") }
+final class BundleExchangeTests: XCTestCase {
+    private enum FixtureError: Error {
+        case unexpectedBundle, failedVerification
+    }
+
+    private let manager = FileManager.default
+    private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private var app: URL { root.appendingPathComponent("Fixture.app") }
+    private var backup: URL { root.appendingPathComponent(".original.backup") }
+    private var staged: URL { root.appendingPathComponent(".replacement") }
+    private var exchange: BundleExchange {
+        BundleExchange(app: app, backup: backup, retire: { try self.manager.moveItem(at: $0, to: self.staged) })
+    }
 
     override func setUpWithError() throws {
-        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: false)
-        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
-        try metadata.write(to: info)
-        try original.write(to: layout)
+        try manager.createDirectory(at: root, withIntermediateDirectories: false)
+        try makeBundle(app, marker: "original")
+        try makeBundle(staged, marker: "replacement")
     }
 
     override func tearDownWithError() throws {
-        try FileManager.default.removeItem(at: app)
+        try manager.removeItem(at: root)
     }
 
-    private func runReplacement(changeDuringStaging: Bool = false) throws -> Int32 {
-        let production = LayoutWriter.replacementScript(old: original, new: replacement, info: metadata)
-        let ownerCheck = #"test "$(stat -f %u "$dir")" = 0"#
-        var script = production
-            .replacingOccurrences(of: "/Applications/KakaoTalk.app", with: app.path)
-            .replacingOccurrences(of: ownerCheck, with: #"test "$(stat -f %u "$dir")" = \#(getuid())"#)
-            .replacingOccurrences(of: "/usr/bin/pgrep -x KakaoTalk", with: "/usr/bin/pgrep -x AdZeroTestDummy")
-        if changeDuringStaging {
-            // Simulate an update after the new file has been staged and before the second check.
-            script = script.replacingOccurrences(of: #"chmod 644 "$stage""#,
-                                                 with: #"chmod 644 "$stage"; printf updated > ../Info.plist"#)
+    private func makeBundle(_ url: URL, marker: String) throws {
+        try manager.createDirectory(at: url, withIntermediateDirectories: false)
+        try Data(marker.utf8).write(to: url.appendingPathComponent("marker"))
+    }
+
+    private func verifyOriginal(_ url: URL) throws {
+        guard try String(contentsOf: url.appendingPathComponent("marker"), encoding: .utf8) == "original" else {
+            throw FixtureError.unexpectedBundle
         }
-        let safe = production.contains(ownerCheck) && script.contains("cd -P " + resources.path)
-            && !script.contains("/Applications/")
-        let fixtureScript = try XCTUnwrap(safe ? script : nil, "Check the fixture path and ownership substitutions.")
-        let shell = Process()
-        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
-        shell.arguments = ["-c", fixtureScript]
-        shell.currentDirectoryURL = app
-        try shell.run()
-        shell.waitUntilExit()
-        XCTAssertEqual(shell.terminationReason, .exit)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: resources.path), [layout.lastPathComponent])
-        return shell.terminationStatus
     }
 
-    func testVerifiedReplacement() throws {
-        XCTAssertEqual(try runReplacement(), 0)
-        XCTAssertEqual(try Data(contentsOf: layout), replacement)
-        XCTAssertEqual(try Data(contentsOf: info), metadata)
+    private func verifyReplacement(_ url: URL) throws {
+        guard try String(contentsOf: url.appendingPathComponent("marker"), encoding: .utf8) == "replacement" else {
+            throw FixtureError.unexpectedBundle
+        }
     }
 
-    func testRefusesChangedLayout() throws {
-        let changed = Data("a different build".utf8)
-        try changed.write(to: layout)
-        XCTAssertEqual(try runReplacement(), 71)
-        XCTAssertEqual(try Data(contentsOf: layout), changed)
+    private func install() throws {
+        try exchange.install(staged: staged, verifyOriginal: verifyOriginal, verifyReplacement: verifyReplacement)
     }
 
-    func testRefusesChangedInfo() throws {
-        let changed = Data("updated metadata".utf8)
-        try changed.write(to: info)
-        XCTAssertEqual(try runReplacement(), 71)
-        XCTAssertEqual(try Data(contentsOf: layout), original)
-        XCTAssertEqual(try Data(contentsOf: info), changed)
+    private func inode(_ url: URL) throws -> UInt64 {
+        let attributes = try manager.attributesOfItem(atPath: url.path)
+        return try XCTUnwrap(attributes[.systemFileNumber] as? NSNumber).uint64Value
     }
 
-    func testConcurrentUpdateRemovesStagedFile() throws {
-        XCTAssertEqual(try runReplacement(changeDuringStaging: true), 71)
-        XCTAssertEqual(try Data(contentsOf: layout), original)
-        XCTAssertEqual(try Data(contentsOf: info), Data("updated".utf8))
+    func testInstallAndRestoreSwapOriginalDirectoryBack() throws {
+        let originalID = try inode(app)
+        let replacementID = try inode(staged)
+        try install()
+        XCTAssertEqual(try inode(app), replacementID)
+        XCTAssertEqual(try inode(backup), originalID)
+        XCTAssertFalse(manager.fileExists(atPath: staged.path))
+
+        try exchange.restore(verifyOriginal: verifyOriginal, verifyReplacement: verifyReplacement)
+        XCTAssertEqual(try inode(app), originalID)
+        try verifyOriginal(app)
+        XCTAssertFalse(manager.fileExists(atPath: backup.path))
+    }
+
+    func testExistingBackupSurvivesCollision() throws {
+        try makeBundle(backup, marker: "previous backup")
+        let backupID = try inode(backup)
+        XCTAssertThrowsError(try install())
+        try verifyOriginal(app)
+        XCTAssertEqual(try inode(backup), backupID)
+        XCTAssertEqual(try String(contentsOf: backup.appendingPathComponent("marker"), encoding: .utf8),
+                       "previous backup")
+    }
+
+    func testFailedVerificationAfterInstallRestoresOriginal() throws {
+        let originalID = try inode(app)
+        var sawSwap = false
+        XCTAssertThrowsError(try exchange.install(staged: staged, verifyOriginal: verifyOriginal) { url in
+            try self.verifyReplacement(url)
+            if url.path == self.app.path {
+                sawSwap = true
+                throw FixtureError.failedVerification
+            }
+        })
+        XCTAssertTrue(sawSwap)
+        XCTAssertEqual(try inode(app), originalID)
+        try verifyOriginal(app)
+        XCTAssertFalse(manager.fileExists(atPath: backup.path))
+    }
+
+    func testFailedVerificationAfterRestoreKeepsBothBundles() throws {
+        try install()
+        let replacementID = try inode(app)
+        let originalID = try inode(backup)
+        var sawSwap = false
+        XCTAssertThrowsError(try exchange.restore(verifyOriginal: { url in
+            try self.verifyOriginal(url)
+            if url.path == self.app.path {
+                sawSwap = true
+                throw FixtureError.failedVerification
+            }
+        }, verifyReplacement: verifyReplacement))
+        XCTAssertTrue(sawSwap)
+        XCTAssertEqual(try inode(app), replacementID)
+        XCTAssertEqual(try inode(backup), originalID)
+        try verifyReplacement(app)
+        try verifyOriginal(backup)
     }
 }

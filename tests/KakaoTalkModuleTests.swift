@@ -100,18 +100,20 @@ final class KakaoTalkModuleTests: XCTestCase {
         let source = URL(fileURLWithPath: "/Applications/KakaoTalk.app/Contents")
         let installed = source.appendingPathComponent("Resources/FSMainViewController.nib")
         guard let bytes = try? Data(contentsOf: installed),
-              let supported = LayoutSpec.supported.first(where: { $0.original == bytes.digest }) else {
-            throw XCTSkip("A supported original KakaoTalk layout is required for this optional integration test.")
+              let supported = LayoutSpec.supported.first(where: { $0.original == bytes.digest || $0.patched == bytes.digest }) else {
+            throw XCTSkip("A supported KakaoTalk layout is required for this optional integration test.")
         }
         try bytes.write(to: layout)
         try Data(contentsOf: source.appendingPathComponent("Info.plist"))
             .write(to: app.appendingPathComponent("Contents/Info.plist"))
         let copy = KakaoTalkModule(appURL: app, backupRoot: backups)
+        if bytes.digest == supported.patched { try copy.setEnabled(false) }
         XCTAssertEqual(copy.inspect().state, .ready)
+        XCTAssertEqual(try Data(contentsOf: layout).digest, supported.original)
         try copy.setEnabled(true)
         XCTAssertEqual(try Data(contentsOf: layout).digest, supported.patched)
         XCTAssertEqual(copy.inspect().state, .applied)
-        try copy.setEnabled(false)
+        try copy.setEnabled(bytes.digest == supported.patched)
         XCTAssertEqual(try Data(contentsOf: layout), bytes)
     }
 }

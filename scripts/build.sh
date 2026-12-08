@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-version=${ADZERO_VERSION:-1.0.0}
+version=${ADZERO_VERSION:-1.0.2}
 identity=${ADZERO_IDENTITY:--}
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 swift build -c release --arch arm64 -Xlinker -rpath -Xlinker @executable_path/../Frameworks
