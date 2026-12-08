@@ -10,7 +10,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "AdCore", path: ".", exclude: [
-            "app", "tests", "scripts", "Resources", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"
+            "app", "tests", "scripts", "docs", "Resources", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"
         ] + (FileManager.default.fileExists(atPath: "Ad-Zero.dmg") ? ["Ad-Zero.dmg"] : []),
             sources: ["core", "kakao-talk"]),
         .executableTarget(name: "AdZero", dependencies: [
